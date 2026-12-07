@@ -297,9 +297,12 @@ impl CallBook {
         let key = uri_user_host(&info.remote);
         let local = uri_user_host(&info.local);
         let addresses = rustone_core::rules::Addresses { local: &local, remote: &key };
+        // A second call can legitimately come from the same gateway
+        // (ViciDial's conference and an inbound call). Only a matching SIP
+        // Call-ID is a duplicate/fork.
         let reject = if self.handled_sip_ids.contains(&info.sip_call_id) {
             Some((487, ""))
-        } else if self.calls.iter().any(|c| c.is_live() && uri_user_host(&c.info.remote) == key)
+        } else if self.calls.iter().any(|c| c.is_live() && c.info.sip_call_id == info.sip_call_id)
             || (!cfg.call_waiting && self.live_count() > 0)
             || (cfg.max_concurrent_calls > 0 && self.live_count() >= cfg.max_concurrent_calls as usize)
         {
@@ -1042,9 +1045,11 @@ mod tests {
         let declined = ended(&mut b, 2, 486);
         assert_eq!((declined[0].kind(), declined[0].is_missed(), declined[0].reason.as_str()), (CallKind::Missed, false, "Declined"));
 
-        // A refused duplicate leaves no trace.
+        // A refused duplicate (same Call-ID) leaves no trace.
         b.on_event(&Event::IncomingCall(info(3, Direction::Incoming, CallState::Incoming, "<sip:300@pbx>")), &cfg);
-        b.on_event(&Event::IncomingCall(info(4, Direction::Incoming, CallState::Incoming, "<sip:300@pbx>")), &cfg);
+        let mut duplicate = info(4, Direction::Incoming, CallState::Incoming, "<sip:300@pbx>");
+        duplicate.sip_call_id = "sip-3".into();
+        b.on_event(&Event::IncomingCall(duplicate), &cfg);
         assert!(ended(&mut b, 4, 486).is_empty());
     }
 
@@ -1068,12 +1073,15 @@ mod tests {
     }
 
     #[test]
-    fn duplicates_and_forks_are_refused() {
+    fn same_address_calls_are_new_but_forks_are_refused() {
         let cfg = CallSettings::default();
         let mut b = book();
         b.on_event(&Event::IncomingCall(info(1, Direction::Incoming, CallState::Incoming, "\"A\" <sip:100@pbx>")), &cfg);
+        // ViciDial sends the conference and the inbound call from the same
+        // gateway address. A different Call-ID makes it a new call, not a
+        // duplicate, so call waiting must accept it.
         let out = b.on_event(&Event::IncomingCall(info(2, Direction::Incoming, CallState::Incoming, "<sip:100@pbx;x=y>")), &cfg);
-        assert_eq!(answers(&out), [486]);
+        assert_eq!(answers(&out), [180]);
 
         b.answer(1, false);
         let mut fork = info(5, Direction::Incoming, CallState::Incoming, "<sip:999@pbx>");
